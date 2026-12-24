@@ -1,0 +1,182 @@
+name: Native sample compatibility
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'forever-zephyr/my-vmp-compat'
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [cpp, go, rust]
+        target: [linux-x64, linux-arm64, windows-x64]
+        include:
+          - target: linux-x64
+            runner: ubuntu-24.04
+            digest: cba6ee94375969a41c1c3f37964b325dde77727f2b25e9fff7edfe0871c1c4c1
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            digest: 2d701e984443702d1844a993eece1068f9f28c10d1e49992145d0f785c75ffb2
+          - target: windows-x64
+            runner: windows-2022
+            digest: 48992d5625bc12dd1a79a1201bb802522c6cce41f65af290e8ea78d3ac307544
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      TARGET: ${{ matrix.target }}
+      LANGUAGE: ${{ matrix.language }}
+    steps:
+      - name: Check out only the sample project
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Compile a native sample
+        shell: python
+        run: |
+          import os, platform, subprocess
+          from pathlib import Path
+          lang, target = os.environ['LANGUAGE'], os.environ['TARGET']
+          arch = {'x86_64':'x64','amd64':'x64','aarch64':'arm64','arm64':'arm64'}[platform.machine().lower()]
+          if target != platform.system().lower() + '-' + arch:
+              raise SystemExit('Wrong runner architecture')
+          win = os.name == 'nt'
+          Path('work').mkdir()
+          out = 'work/original' + ('.exe' if win else '')
+          commands = {
+              'cpp': ['g++','-O2','-std=c++17','samples/tiles.cpp','-o',out] + (['-static'] if win else []),
+              'go': ['go','build','-trimpath','-buildvcs=false','-o',out,'samples/tiles.go'],
+              'rust': ['rustc','-O','samples/tiles.rs','-o',out] + (['-C','target-feature=+crt-static'] if win else []),
+          }
+          subprocess.run(commands[lang], check=True, timeout=300)
+      - name: Read the private tool bundle
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ${{ secrets.VMP_TOOLS_REPOSITORY }}
+          ref: ${{ secrets.VMP_TOOLS_REF }}
+          ssh-key: ${{ secrets.VMP_TOOLS_SSH_KEY }}
+          persist-credentials: false
+          path: private-tools
+      - name: Compare behavior and stage just the verified sample
+        id: check
+        shell: python
+        env:
+          DIGEST: ${{ matrix.digest }}
+        run: |
+          import hashlib, os, re, subprocess, tarfile, zipfile
+          from pathlib import Path
+          target, lang = os.environ['TARGET'], os.environ['LANGUAGE']
+          ext = '.exe' if os.name == 'nt' else ''
+          stem = f'tiles-{lang}-{target}-vmp'
+          tool = Path('private-tools', target + ext).resolve()
+          source = Path('work', 'original' + ext).resolve()
+          output = Path('work', stem + ext).resolve()
+          def sha(p):
+              return hashlib.sha256(p.read_bytes()).hexdigest()
+          if not tool.is_file() or sha(tool) != os.environ['DIGEST']:
+              raise SystemExit('Private tool integrity check failed')
+          tool.chmod(0o700)
+          env = {k:v for k,v in os.environ.items() if k.upper() in
+                 {'SYSTEMROOT','WINDIR','TEMP','TMP','TMPDIR','PATH','LANG','LC_ALL'}}
+          def check(path):
+              results = []
+              for args, code, answer in [(['0'],0,'4'),(['7'],0,'32'),(['10000'],0,'40004'),
+                                         (['10001'],2,''), (['bad'],2,''), ([],2,'')]:
+                  p = subprocess.run([str(path),*args], capture_output=True, timeout=20, env=env)
+                  if p.returncode != code or p.stdout.splitlines() != ([answer.encode()] if answer else []) or p.stderr:
+                      raise SystemExit(f'{path.name} failed an input check (exit {p.returncode})')
+                  results.append((p.returncode,p.stdout,p.stderr))
+              return results
+          expected = check(source)
+          print('Original passed all six cases', flush=True)
+          original_hash = sha(source)
+          proc = subprocess.run([str(tool),'protect','--file',str(source),'--output',str(output),'--auto'],
+                                capture_output=True, timeout=600, env=env)
+          stats = re.findall(rb'^automatic: candidates=(\d+), protected=(\d+), skipped=(\d+), seed=\d+\r?$',
+                             proc.stdout, re.M)
+          if proc.returncode or len(stats) != 1:
+              raise SystemExit(f'Conversion did not complete (exit {proc.returncode})')
+          total, protected, skipped = map(int,stats[0])
+          if protected < 1 or protected + skipped != total:
+              raise SystemExit('No verified transformation or inconsistent counts')
+          if output.is_symlink() or not output.is_file() or sha(source) != original_hash or sha(output) in (original_hash,sha(tool)):
+              raise SystemExit('Output integrity check failed')
+          if check(output) != expected:
+              raise SystemExit('Program behavior changed')
+          print(f'Passed six comparisons. Protected {protected}, skipped {skipped}')
+          Path('verified').mkdir()
+          if ext:
+              archive = Path('verified',stem + '.zip')
+              with zipfile.ZipFile(archive,'x',zipfile.ZIP_DEFLATED) as z:
+                  z.write(output,output.name)
+          else:
+              archive = Path('verified',stem + '.tar.gz')
+              with tarfile.open(archive,'x:gz') as t:
+                  t.add(output,arcname=output.name,recursive=False)
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+              print(f'archive={archive.as_posix()}',file=f)
+      - name: Upload the single verified archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verified-${{ matrix.language }}-${{ matrix.target }}
+          path: ${{ steps.check.outputs.archive }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: verified-*
+          merge-multiple: true
+          path: assets
+      - name: Validate all nine archives and create a manifest
+        working-directory: assets
+        shell: python
+        run: |
+          import hashlib, itertools, tarfile, zipfile
+          from pathlib import Path
+          expected = {}
+          for lang, target in itertools.product(('cpp','go','rust'),('linux-x64','linux-arm64','windows-x64')):
+              base = f'tiles-{lang}-{target}-vmp'
+              win = target == 'windows-x64'
+              expected[base + ('.zip' if win else '.tar.gz')] = base + ('.exe' if win else '')
+          if set(expected) != {p.name for p in Path('.').iterdir()}:
+              raise SystemExit('Unexpected release asset set')
+          with open('SHA256SUMS','x') as sums:
+              for filename, member in sorted(expected.items()):
+                  path = Path(filename)
+                  if not path.is_file() or path.is_symlink():
+                      raise SystemExit('Invalid asset')
+                  if filename.endswith('.zip'):
+                      with zipfile.ZipFile(path) as z:
+                          if z.namelist() != [member] or z.testzip() or not z.getinfo(member).file_size:
+                              raise SystemExit('Invalid Windows archive')
+                  else:
+                      with tarfile.open(path,'r:gz') as t:
+                          if t.getnames() != [member] or not t.getmember(member).isfile() or not t.getmember(member).size:
+                              raise SystemExit('Invalid Linux archive')
+                  print(hashlib.sha256(path.read_bytes()).hexdigest(),filename,sep='  ',file=sums)
+      - name: Release and download for verification
+        working-directory: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sha256sum -c SHA256SUMS
+          gh release create "$TAG" --verify-tag --title "Native compatibility $TAG" \
+            --notes "Nine verified sample programs. Each passed six input checks before and after processing." \
+            tiles-*.tar.gz tiles-*.zip SHA256SUMS
+          gh release download "$TAG" --dir ../download
+          cd ../download
+          cmp SHA256SUMS ../assets/SHA256SUMS
+          sha256sum -c SHA256SUMS
