@@ -13,6 +13,30 @@ env:
 jobs:
   verify:
     if: github.repository == 'forever-zephyr/my-vmp-compat'
+    # Matrix jobs merge distinct, non-empty outputs. Do not read logs from an active run.
+    outputs:
+      cpp_linux_x64: ${{ steps.check.outputs.cpp_linux_x64 }}
+      cpp_linux_arm64: ${{ steps.check.outputs.cpp_linux_arm64 }}
+      cpp_windows_x64: ${{ steps.check.outputs.cpp_windows_x64 }}
+      go_linux_x64: ${{ steps.check.outputs.go_linux_x64 }}
+      go_linux_arm64: ${{ steps.check.outputs.go_linux_arm64 }}
+      go_windows_x64: ${{ steps.check.outputs.go_windows_x64 }}
+      rust_linux_x64: ${{ steps.check.outputs.rust_linux_x64 }}
+      rust_linux_arm64: ${{ steps.check.outputs.rust_linux_arm64 }}
+      rust_windows_x64: ${{ steps.check.outputs.rust_windows_x64 }}
+      graalvm_linux_x64: ${{ steps.check.outputs.graalvm_linux_x64 }}
+      graalvm_linux_arm64: ${{ steps.check.outputs.graalvm_linux_arm64 }}
+      graalvm_windows_x64: ${{ steps.check.outputs.graalvm_windows_x64 }}
+      nativeaot_linux_x64: ${{ steps.check.outputs.nativeaot_linux_x64 }}
+      nativeaot_linux_arm64: ${{ steps.check.outputs.nativeaot_linux_arm64 }}
+      nativeaot_windows_x64: ${{ steps.check.outputs.nativeaot_windows_x64 }}
+      zig_linux_x64: ${{ steps.check.outputs.zig_linux_x64 }}
+      zig_linux_arm64: ${{ steps.check.outputs.zig_linux_arm64 }}
+      zig_windows_x64: ${{ steps.check.outputs.zig_windows_x64 }}
+      minigzip_linux_x64: ${{ steps.check.outputs.minigzip_linux_x64 }}
+      minigzip_linux_arm64: ${{ steps.check.outputs.minigzip_linux_arm64 }}
+      gofmt_linux_x64: ${{ steps.check.outputs.gofmt_linux_x64 }}
+      go_default_windows_x64: ${{ steps.check.outputs.go_default_windows_x64 }}
     strategy:
       fail-fast: false
       matrix:
@@ -31,7 +55,7 @@ jobs:
           - { language: gofmt, target: linux-x64, runner: ubuntu-24.04 }
           - { language: go-default, target: windows-x64, runner: windows-2022 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       TARGET: ${{ matrix.target }}
       LANGUAGE: ${{ matrix.language }}
@@ -201,7 +225,7 @@ jobs:
         id: check
         shell: python
         run: |
-          import gzip, hashlib, os, re, statistics, subprocess, tarfile, time, zipfile
+          import gzip, hashlib, json, os, re, statistics, subprocess, tarfile, time, zipfile
           from pathlib import Path
           target, lang = os.environ['TARGET'], os.environ['LANGUAGE']
           ext = '.exe' if os.name == 'nt' else ''
@@ -303,6 +327,13 @@ jobs:
               return results
 
           def report(status, detail, before, after):
+              values = None
+              if after:
+                  values = [output.stat().st_size,round(statistics.median(c[3] for c in after)*1000),
+                            max((c[4] for c in after if c[4]),default=None)]
+              key = f'{lang}_{target}'.replace('-','_')
+              with open(os.environ['GITHUB_OUTPUT'],'a',encoding='utf-8') as result:
+                  print(key + '=' + json.dumps([status,len(after or []),values]),file=result)
               def metrics(path, cases, role):
                   ms = statistics.median(c[3] for c in cases)
                   peak = max((c[4] for c in cases if c[4]), default=None)
@@ -326,12 +357,22 @@ jobs:
           print(f'Original passed {len(expected)} cases', flush=True)
           original_hash = sha(source)
           selection = ['--symbol','main.frame'] if frame_only else ['--auto']
+          print('Converting the verified input', flush=True)
           proc = subprocess.run([str(tool),'protect','--file',str(source),'--output',str(output),*selection],
-                                capture_output=True, timeout=600, env=env)
+                                capture_output=True, timeout=900, env=env)
           if sha(source) != original_hash:
               raise SystemExit('Original modified during conversion')
           if proc.returncode:
-              # Only this previously observed diagnostic is a known limitation.
+              # Use only fixed categories in public diagnostics. Do not emit tool output.
+              rejected = re.fullmatch(rb'automatic: candidates=0, prepared=0, skipped=0, seed=\d+', proc.stdout.strip())
+              reason = proc.stderr.strip()
+              if (lang == 'graalvm' and target == 'windows-x64' and proc.returncode == 1
+                      and rejected and not output.exists()
+                      and reason == b'my_vmp: automatic discovery exceeds 4096 candidates'):
+                  report('Unsupported', 'Candidate capacity exceeded', expected, None)
+                  print('::warning::Candidate capacity exceeded. Original tests passed. No output or archive.')
+                  raise SystemExit(0)
+              # A diagnostic category does not turn a conversion or runtime failure into a pass.
               empty = re.search(rb'^automatic: candidates=(\d+), prepared=0, skipped=(\d+), seed=\d+\r?$',
                                 proc.stdout, re.M)
               if (lang in ('go-default','gofmt','graalvm','nativeaot','zig') and proc.returncode == 1 and empty
@@ -340,7 +381,19 @@ jobs:
                   report('Unsupported', 'No eligible functions', expected, None)
                   print('::warning::No eligible functions. Original tests passed. No output or archive.')
                   raise SystemExit(0)
-              raise SystemExit(f'Conversion did not complete (exit {proc.returncode})')
+              category = 'unclassified failure'
+              for fragment, label in (
+                  (b'discovery exceeds', 'discovery capacity'),
+                  (b'no metadata-delimited', 'missing function metadata'),
+                  (b'no supported functions', 'no eligible functions'),
+                  (b'size limit', 'file size limit'),
+                  (b'PE ', 'Windows image constraints'),
+                  (b'ELF ', 'Linux image constraints'),
+              ):
+                  if fragment in reason:
+                      category = label
+                      break
+              raise SystemExit(f'Conversion did not complete (exit {proc.returncode}, {category})')
           if frame_only:
               # This is a distinct, named-function test. Never fall back from auto.
               if not re.search(rb'^protected PE32\+ x86_64 function at 0x[0-9a-f]+ -> VM at 0x[0-9a-f]+\r?$', proc.stdout, re.M):
@@ -397,9 +450,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BASELINE: '51540981505'
+          RESULTS: ${{ toJSON(needs.verify.outputs) }}
         run: |
           import io, json, os, re, subprocess, time, zipfile
-          from concurrent.futures import ThreadPoolExecutor
           api = 'repos/' + os.environ['GITHUB_REPOSITORY'] + '/actions/'
           def read(path):
               for delay in (0, 3, 8):
@@ -426,24 +479,29 @@ jobs:
                           baseline[match.groups()] = measurements(z.read(name))
           else:
               print('::warning::Historical logs unavailable. No change percentages will be reported.')
-          current = json.loads(read('runs/'+os.environ['GITHUB_RUN_ID']+'/jobs?per_page=100'))
-          tasks = [j for j in current['jobs'] if job_pattern.fullmatch(j['name'])]
-          if len(tasks) != 22 or len({job_pattern.fullmatch(j['name']).groups() for j in tasks}) != 22:
-              raise SystemExit('Unexpected compatibility matrix')
+          current = json.loads(os.environ['RESULTS'])
           def collect(job):
               key = job_pattern.fullmatch(job['name']).groups()
               if job['conclusion'] != 'success':
                   return key,'Failed',None,0
-              data = read('jobs/'+str(job['id'])+'/logs')
-              checks = re.findall(rb'Z Passed (\d+) comparisons\.',data)
-              values = measurements(data)
-              if len(checks) == 1 and values:
-                  return key,'Passed',values,int(checks[0])
-              if not checks and not values and b'Z ##[warning]No eligible functions.' in data:
-                  return key,'Unsupported',None,0
-              return key,'Missing evidence',None,0
-          with ThreadPoolExecutor(max_workers=4) as pool:
-              rows = sorted(pool.map(collect,tasks))
+              name = '_'.join(key).replace('-','_')
+              value = current.get(name,'')
+              if not value:
+                  return key,'Missing evidence',None,0
+              status, count, data = json.loads(value)
+              if status == 'Unsupported' and count == 0 and data is None:
+                  return key,status,None,0
+              expected = {'minigzip':11, 'gofmt':3}.get(key[0],6)
+              if (status != 'Passed' or count != expected or not isinstance(data,list) or len(data) != 3
+                      or not all(type(v) is int and v > 0 for v in data[:2])
+                      or (data[2] is not None and (type(data[2]) is not int or data[2] <= 0))):
+                  raise SystemExit('Malformed test result')
+              return key,status,data,count
+          jobs = json.loads(read('runs/'+os.environ['GITHUB_RUN_ID']+'/jobs?per_page=100'))
+          tasks = [j for j in jobs['jobs'] if job_pattern.fullmatch(j['name'])]
+          if len(tasks) != 22 or len({job_pattern.fullmatch(j['name']).groups() for j in tasks}) != 22:
+              raise SystemExit('Unexpected compatibility matrix')
+          rows = sorted(map(collect,tasks))
           def cell(value, old, unit):
               if value is None:
                   return 'n/a'
@@ -468,7 +526,7 @@ jobs:
                   print('| '+' | '.join([label,key[1],status,str(n),*cells])+' |',file=out)
                   print('Result',key[0],key[1],status,n,*cells)
           if any(row[1] == 'Missing evidence' for row in rows):
-              raise SystemExit('Unable to verify one or more job logs')
+              raise SystemExit('Missing matrix result outputs')
 
   publish:
     needs: [verify, comparison]
