@@ -5,7 +5,8 @@ fn border(width: u32) u32 {
 }
 
 pub fn main() !void {
-    var args = std.process.args();
+    var args = try std.process.argsWithAllocator(std.heap.page_allocator);
+    defer args.deinit();
     _ = args.next();
     const input = args.next() orelse std.process.exit(2);
     const width = std.fmt.parseUnsigned(u32, input, 10) catch std.process.exit(2);

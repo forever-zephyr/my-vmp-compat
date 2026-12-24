@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [cpp, go, rust]
+        language: [cpp, go, rust, graalvm, nativeaot, zig]
         target: [linux-x64, linux-arm64, windows-x64]
         include:
           - target: linux-x64
@@ -25,15 +25,11 @@ jobs:
             runner: ubuntu-24.04-arm
           - target: windows-x64
             runner: windows-2022
-          # Run upstream programs for comparison only. Never upload these files.
+          # Only the original cpp/go/rust samples are release assets.
           - { language: minigzip, target: linux-x64, runner: ubuntu-24.04 }
           - { language: minigzip, target: linux-arm64, runner: ubuntu-24.04-arm }
           - { language: gofmt, target: linux-x64, runner: ubuntu-24.04 }
           - { language: go-default, target: windows-x64, runner: windows-2022 }
-          # These first-pass compatibility checks do not publish binaries.
-          - { language: graalvm, target: linux-x64, runner: ubuntu-24.04 }
-          - { language: nativeaot, target: linux-x64, runner: ubuntu-24.04 }
-          - { language: zig, target: linux-x64, runner: ubuntu-24.04 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     env:
@@ -52,30 +48,64 @@ jobs:
           ref: 51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf
           path: zlib
           persist-credentials: false
-      - name: Install the pinned GraalVM Community JDK
-        if: matrix.language == 'graalvm'
-        shell: bash
+      - name: Install .NET 8 SDK on the ARM64 runner
+        if: matrix.language == 'nativeaot' && matrix.target == 'linux-arm64'
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: '8.0.416'
+      - name: Install the pinned native toolchain for the current runner
+        if: matrix.language == 'graalvm' || matrix.language == 'zig'
+        shell: python
         run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 --max-time 240 -o jdk.tgz \
-            https://github.com/graalvm/graalvm-ce-builds/releases/download/jdk-25.0.2/graalvm-community-jdk-25.0.2_linux-x64_bin.tar.gz
-          echo 'e0be791c8fda4d03b6b0a0cb824fef3149736170057b3a515252b44419606af0  jdk.tgz' | sha256sum -c -
-          mkdir graal
-          tar -xzf jdk.tgz --strip-components=1 -C graal
-          echo "$RUNNER_TEMP/graal/bin" >> "$GITHUB_PATH"
-          echo "JAVA_HOME=$RUNNER_TEMP/graal" >> "$GITHUB_ENV"
-      - name: Install the pinned Zig compiler
-        if: matrix.language == 'zig'
-        shell: bash
+          import hashlib, os, subprocess
+          from pathlib import Path
+          lang, target = os.environ['LANGUAGE'], os.environ['TARGET']
+          if lang == 'graalvm':
+              suffix, digest = {
+                  'linux-x64': ('linux-x64_bin.tar.gz', 'e0be791c8fda4d03b6b0a0cb824fef3149736170057b3a515252b44419606af0'),
+                  'linux-arm64': ('linux-aarch64_bin.tar.gz', 'b4580d9f223d0a4b3a1757e58b18ff4c1db950e67e105fc5cb741457d2384a71'),
+                  'windows-x64': ('windows-x64_bin.zip', '72edc27ce2dd3c156332144a339c97995745cae291205ed2f9b5cc26aa9cb422'),
+              }[target]
+              url = 'https://github.com/graalvm/graalvm-ce-builds/releases/download/jdk-25.0.2/graalvm-community-jdk-25.0.2_' + suffix
+          else:
+              suffix, digest = {
+                  'linux-x64': ('linux-x86_64-0.13.0.tar.xz', 'd45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea'),
+                  'linux-arm64': ('linux-aarch64-0.13.0.tar.xz', '041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556'),
+                  'windows-x64': ('windows-x86_64-0.13.0.zip', 'd859994725ef9402381e557c60bb57497215682e355204d754ee3df75ee3c158'),
+              }[target]
+              url = 'https://ziglang.org/download/0.13.0/zig-' + suffix
+          root = Path(os.environ['RUNNER_TEMP']) / 'compiler'
+          root.mkdir()
+          archive = root.parent / suffix
+          subprocess.run(['curl','--retry','3','--max-time','240','-fsSL','-o',str(archive),url],check=True)
+          with archive.open('rb') as f:
+              checksum = hashlib.sha256()
+              for block in iter(lambda: f.read(1024*1024), b''):
+                  checksum.update(block)
+          if checksum.hexdigest() != digest:
+              raise SystemExit('Toolchain checksum mismatch')
+          subprocess.run(['tar','-xf',str(archive),'-C',str(root)],check=True)
+          home, = [p for p in root.iterdir() if p.is_dir()]
+          with open(os.environ['GITHUB_PATH'],'a',encoding='utf-8') as f:
+              print(home / 'bin' if lang == 'graalvm' else home,file=f)
+          if lang == 'graalvm':
+              with open(os.environ['GITHUB_ENV'],'a',encoding='utf-8') as f:
+                  print(f'JAVA_HOME={home}',file=f)
+      - name: Enable the x64 Visual Studio build environment for Native Image
+        if: matrix.language == 'graalvm' && runner.os == 'Windows'
+        shell: pwsh
         run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 --max-time 180 -o zig.tar.xz \
-            https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
-          echo 'd45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea  zig.tar.xz' | sha256sum -c -
-          tar -xf zig.tar.xz
-          echo "$RUNNER_TEMP/zig-linux-x86_64-0.13.0" >> "$GITHUB_PATH"
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Missing Visual Studio x64 toolset' }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          foreach ($name in 'INCLUDE','LIB','LIBPATH','VCToolsInstallDir','VCINSTALLDIR','WindowsSdkDir','WindowsSDKVersion','VSINSTALLDIR') {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($value) { "$name=$value" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
+          }
+          Split-Path (Get-Command cl.exe).Source | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Split-Path (Get-Command rc.exe).Source | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Compile a native sample
         shell: python
         run: |
@@ -104,24 +134,35 @@ jobs:
               commands['go'][4:4] = ['-ldflags=-linkmode=external -w']
               print('Go for Windows: MinGW, main.frame only', flush=True)
           if lang == 'graalvm':
-              subprocess.run(['native-image','--version'],check=True)
+              native = str(Path(os.environ['JAVA_HOME'],'bin','native-image.cmd' if win else 'native-image'))
+              subprocess.run([native,'--version'],check=True)
               subprocess.run(['javac','-d','work','samples/Frame.java'],check=True)
-              commands[lang] = ['native-image','--no-fallback','-cp','work','-o',out,'Frame']
+              commands[lang] = [native,'--no-fallback','-cp','work','-o',str(Path('work/original').resolve()),'Frame']
           if lang == 'nativeaot':
               subprocess.run(['dotnet','--version'],check=True)
               commands[lang] = ['dotnet','publish','samples/nativeaot/Frame.csproj','-c','Release',
-                                '-r','linux-x64','--self-contained','true','-o','work/publish']
+                                '-r','win-x64' if win else target,'--self-contained','true','-o','work/publish']
           if lang == 'zig':
               subprocess.run(['zig','version'],check=True)
               commands[lang] = ['zig','build-exe','samples/tiles.zig','-O','ReleaseFast','-femit-bin='+out]
           subprocess.run(commands[lang], check=True, timeout=600)
           if lang == 'nativeaot':
-              Path('work/publish/Frame').rename(out)
-          if lang in ('graalvm','nativeaot','zig'):
-              with open(out,'rb') as f:
-                  header = f.read(20)
-              if header[:6] != b'\x7fELF\x02\x01' or int.from_bytes(header[18:20],'little') != 62:
-                  raise SystemExit('Expected a native Linux x64 executable')
+              Path('work/publish', 'Frame.exe' if win else 'Frame').rename(out)
+          if win and lang == 'graalvm' and not Path(out).exists() and Path('work/original').is_file():
+              Path('work/original').rename(out)
+          with open(out,'rb') as f:
+              header = f.read(64)
+              if win:
+                  if header[:2] != b'MZ':
+                      raise SystemExit('Expected a Windows executable')
+                  f.seek(int.from_bytes(header[60:64],'little'))
+                  pe = f.read(26)
+                  if pe[:6] != b'PE\0\0\x64\x86' or pe[24:26] != b'\x0b\x02':
+                      raise SystemExit('Expected a Windows x64 PE32+ executable')
+              else:
+                  machine = 183 if target == 'linux-arm64' else 62
+                  if header[:6] != b'\x7fELF\x02\x01' or int.from_bytes(header[18:20],'little') != machine:
+                      raise SystemExit('ELF architecture mismatch')
       - name: Read the private tool bundle
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -232,6 +273,14 @@ jobs:
                       if bad[0] != 1 or b'incorrect data check' not in bad[2]:
                           raise SystemExit('Expected a checksum error')
                       results.extend((encoded,decoded,bad))
+                  # Interoperate with a second gzip implementation, including concatenated members.
+                  left, right = b'left', bytes(range(256))*32
+                  for stream, want in [(gzip.compress(right,mtime=0),right),
+                                       (gzip.compress(left,mtime=0)+gzip.compress(right,mtime=0),left+right)]:
+                      decoded = invoke(path, ['-d'], stream)
+                      if decoded[:3] != (0,want,b''):
+                          raise SystemExit('Failed to read independently compressed members')
+                      results.append(decoded)
               elif lang == 'gofmt':
                   for args,data,want in [
                       ([],b'package p\nfunc f(){println("test")}\n',b'package p\n\nfunc f() { println("test") }\n'),
@@ -272,7 +321,7 @@ jobs:
                       print('| No output | 0 | — | — | — |',file=out)
                   print('\nTiming includes launch and I/O. Memory is the largest reported Linux RSS or Windows working set across cases. Unavailable readings are n/a.',file=out)
 
-          print('Compatibility schema v3', flush=True)
+          print('Compatibility schema v4', flush=True)
           expected = check(source)
           print(f'Original passed {len(expected)} cases', flush=True)
           original_hash = sha(source)
@@ -335,8 +384,94 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  publish:
+  comparison:
+    if: always() && !cancelled() && github.repository == 'forever-zephyr/my-vmp-compat'
     needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    timeout-minutes: 8
+    steps:
+      - name: Compare native results with the v0.3.0 hosted run
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE: '51540981505'
+        run: |
+          import io, json, os, re, subprocess, time, zipfile
+          from concurrent.futures import ThreadPoolExecutor
+          api = 'repos/' + os.environ['GITHUB_REPOSITORY'] + '/actions/'
+          def read(path):
+              for delay in (0, 3, 8):
+                  time.sleep(delay)
+                  result = subprocess.run(['gh','api',api+path],capture_output=True,timeout=60)
+                  if not result.returncode:
+                      return result.stdout
+              return b''
+          job_pattern = re.compile(r'verify \(([a-z-]+), ([a-z0-9-]+)(?:, [a-z0-9.-]+)?\)')
+          metric = re.compile(rb'Z Metrics verified bytes=(\d+) median_us=(\d+) peak_kib=(na|\d+)\r?$', re.M)
+          def measurements(data):
+              matches = metric.findall(data)
+              if len(matches) == 1:
+                  return tuple(None if v == b'na' else int(v) for v in matches[0])
+          baseline = {}
+          previous = read('runs/' + os.environ['BASELINE'] + '/logs')
+          if previous:
+              with zipfile.ZipFile(io.BytesIO(previous)) as z:
+                  for name in z.namelist():
+                      if '/' in name:
+                          continue
+                      match = job_pattern.fullmatch(re.sub(r'^\d+_|\.txt$', '', name))
+                      if match:
+                          baseline[match.groups()] = measurements(z.read(name))
+          else:
+              print('::warning::Historical logs unavailable. No change percentages will be reported.')
+          current = json.loads(read('runs/'+os.environ['GITHUB_RUN_ID']+'/jobs?per_page=100'))
+          tasks = [j for j in current['jobs'] if job_pattern.fullmatch(j['name'])]
+          if len(tasks) != 22 or len({job_pattern.fullmatch(j['name']).groups() for j in tasks}) != 22:
+              raise SystemExit('Unexpected compatibility matrix')
+          def collect(job):
+              key = job_pattern.fullmatch(job['name']).groups()
+              if job['conclusion'] != 'success':
+                  return key,'Failed',None,0
+              data = read('jobs/'+str(job['id'])+'/logs')
+              checks = re.findall(rb'Z Passed (\d+) comparisons\.',data)
+              values = measurements(data)
+              if len(checks) == 1 and values:
+                  return key,'Passed',values,int(checks[0])
+              if not checks and not values and b'Z ##[warning]No eligible functions.' in data:
+                  return key,'Unsupported',None,0
+              return key,'Missing evidence',None,0
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              rows = sorted(pool.map(collect,tasks))
+          def cell(value, old, unit):
+              if value is None:
+                  return 'n/a'
+              number = f'{value/1000:.3f}' if unit == 1 else f'{value:,}'
+              return number if not old else number + f' ({(value / old - 1) * 100:+.1f}%)'
+          passed = sum(row[1]=='Passed' for row in rows)
+          unsupported = sum(row[1]=='Unsupported' for row in rows)
+          count = sum(row[3] for row in rows)
+          print(f'Hosted checks: {passed} passed, {unsupported} unsupported, {len(rows)-passed-unsupported} unresolved, {count} comparisons')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
+              print('## Compatibility across native runners\n',file=out)
+              print(f'{passed} passed · {unsupported} unsupported · {len(rows)-passed-unsupported} unresolved · {count} input comparisons\n',file=out)
+              print('Verified programs compared with [v0.3.0](https://github.com/forever-zephyr/my-vmp-compat/actions/runs/51540981505). New or missing baselines have no percentage. Time includes process launch. The minigzip case set changed, so its time and memory deltas are omitted.\n',file=out)
+              print('| Program | Runner | Result | Cases | Bytes | Median ms | Peak KiB |',file=out)
+              print('|---|---|---|---:|---:|---:|---:|',file=out)
+              for key,status,values,n in rows:
+                  old = baseline.get(key) or (None,None,None)
+                  if key[0]=='minigzip':
+                      old = (old[0],None,None)
+                  label = 'go (main.frame only)' if key == ('go','windows-x64') else key[0]
+                  cells = [cell(v,old[i],i) for i,v in enumerate(values)] if values else ['—']*3
+                  print('| '+' | '.join([label,key[1],status,str(n),*cells])+' |',file=out)
+                  print('Result',key[0],key[1],status,n,*cells)
+          if any(row[1] == 'Missing evidence' for row in rows):
+              raise SystemExit('Unable to verify one or more job logs')
+
+  publish:
+    needs: [verify, comparison]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
