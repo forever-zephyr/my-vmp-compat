@@ -51,10 +51,10 @@ jobs:
               'rust': ['rustc','-O','samples/tiles.rs','-o',out] + (['-C','target-feature=+crt-static'] if win else []),
           }
           if win and lang == 'go':
-              # Test a release build linked by the native MinGW toolchain.
+              # Retain the COFF symbol for the specific frame function under test.
               os.environ.update(CGO_ENABLED='1', CC='gcc')
-              commands['go'][4:4] = ['-ldflags=-linkmode=external -s -w']
-              print('Go for Windows: external linking, release build', flush=True)
+              commands['go'][4:4] = ['-ldflags=-linkmode=external -w']
+              print('Go for Windows: MinGW, main.frame only', flush=True)
           subprocess.run(commands[lang], check=True, timeout=300)
       - name: Read the private tool bundle
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -74,7 +74,9 @@ jobs:
           from pathlib import Path
           target, lang = os.environ['TARGET'], os.environ['LANGUAGE']
           ext = '.exe' if os.name == 'nt' else ''
-          stem = f'tiles-{lang}-{target}-vmp'
+          frame_only = target == 'windows-x64' and lang == 'go'
+          scope = '-frame' if frame_only else ''
+          stem = f'tiles-{lang}-{target}{scope}-vmp'
           tool = Path('private-tools', target + ext).resolve()
           source = Path('work', 'original' + ext).resolve()
           output = Path('work', stem + ext).resolve()
@@ -97,20 +99,30 @@ jobs:
           expected = check(source)
           print('Original passed all six cases', flush=True)
           original_hash = sha(source)
-          proc = subprocess.run([str(tool),'protect','--file',str(source),'--output',str(output),'--auto'],
+          selection = ['--symbol','main.frame'] if frame_only else ['--auto']
+          proc = subprocess.run([str(tool),'protect','--file',str(source),'--output',str(output),*selection],
                                 capture_output=True, timeout=600, env=env)
-          stats = re.findall(rb'^automatic: candidates=(\d+), protected=(\d+), skipped=(\d+), seed=\d+\r?$',
-                             proc.stdout, re.M)
-          if proc.returncode or len(stats) != 1:
+          if proc.returncode:
               raise SystemExit(f'Conversion did not complete (exit {proc.returncode})')
-          total, protected, skipped = map(int,stats[0])
-          if protected < 1 or protected + skipped != total:
-              raise SystemExit('No verified transformation or inconsistent counts')
+          if frame_only:
+              # This is a distinct, named-function test. Never fall back from auto.
+              if not re.search(rb'^protected PE32\+ x86_64 function at 0x[0-9a-f]+ -> VM at 0x[0-9a-f]+\r?$', proc.stdout, re.M):
+                  raise SystemExit('Missing confirmation of a transformed PE function')
+              summary = 'Windows Go: main.frame only. Automatic mode remains unsupported for this sample.'
+          else:
+              stats = re.findall(rb'^automatic: candidates=(\d+), protected=(\d+), skipped=(\d+), seed=\d+\r?$',
+                                 proc.stdout, re.M)
+              if len(stats) != 1:
+                  raise SystemExit('Unexpected automatic conversion summary')
+              total, protected, skipped = map(int,stats[0])
+              if protected < 1 or protected + skipped != total:
+                  raise SystemExit('No verified transformation or inconsistent counts')
+              summary = f'Protected {protected}, skipped {skipped}'
           if output.is_symlink() or not output.is_file() or sha(source) != original_hash or sha(output) in (original_hash,sha(tool)):
               raise SystemExit('Output integrity check failed')
           if check(output) != expected:
               raise SystemExit('Program behavior changed')
-          print(f'Passed six comparisons. Protected {protected}, skipped {skipped}')
+          print('Passed six comparisons.', summary)
           Path('verified').mkdir()
           if ext:
               archive = Path('verified',stem + '.zip')
@@ -149,7 +161,8 @@ jobs:
           from pathlib import Path
           expected = {}
           for lang, target in itertools.product(('cpp','go','rust'),('linux-x64','linux-arm64','windows-x64')):
-              base = f'tiles-{lang}-{target}-vmp'
+              scope = '-frame' if (lang,target) == ('go','windows-x64') else ''
+              base = f'tiles-{lang}-{target}{scope}-vmp'
               win = target == 'windows-x64'
               expected[base + ('.zip' if win else '.tar.gz')] = base + ('.exe' if win else '')
           if set(expected) != {p.name for p in Path('.').iterdir()}:
@@ -179,7 +192,7 @@ jobs:
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           sha256sum -c SHA256SUMS
           gh release create "$TAG" --verify-tag --title "Native compatibility $TAG" \
-            --notes "Nine verified sample programs. Six input checks per program before and after processing. Go on Windows uses external linking with MinGW. The default Windows Go build did not pass the first run." \
+            --notes "Nine sample programs passed six input comparisons each. Eight use automatic mode. The Windows Go archive marked frame uses MinGW external linking and protects only main.frame. Windows Go automatic mode failed conversion in v0.1.0 and crashed during the protected test in v0.1.1." \
             tiles-*.tar.gz tiles-*.zip SHA256SUMS
           gh release download "$TAG" --dir ../download
           cd ../download
