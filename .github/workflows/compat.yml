@@ -37,6 +37,12 @@ jobs:
       minigzip_linux_arm64: ${{ steps.check.outputs.minigzip_linux_arm64 }}
       gofmt_linux_x64: ${{ steps.check.outputs.gofmt_linux_x64 }}
       go_default_windows_x64: ${{ steps.check.outputs.go_default_windows_x64 }}
+      go125_linux_x64: ${{ steps.check.outputs.go125_linux_x64 }}
+      go125_windows_x64: ${{ steps.check.outputs.go125_windows_x64 }}
+      gofmt125_linux_x64: ${{ steps.check.outputs.gofmt125_linux_x64 }}
+      go126_linux_x64: ${{ steps.check.outputs.go126_linux_x64 }}
+      go126_windows_x64: ${{ steps.check.outputs.go126_windows_x64 }}
+      gofmt126_linux_x64: ${{ steps.check.outputs.gofmt126_linux_x64 }}
     strategy:
       fail-fast: false
       matrix:
@@ -54,6 +60,13 @@ jobs:
           - { language: minigzip, target: linux-arm64, runner: ubuntu-24.04-arm }
           - { language: gofmt, target: linux-x64, runner: ubuntu-24.04 }
           - { language: go-default, target: windows-x64, runner: windows-2022 }
+          # Same inputs for each toolchain. No external linking or release uploads for these probes.
+          - { language: go125, target: linux-x64, runner: ubuntu-24.04 }
+          - { language: go125, target: windows-x64, runner: windows-2022 }
+          - { language: gofmt125, target: linux-x64, runner: ubuntu-24.04 }
+          - { language: go126, target: linux-x64, runner: ubuntu-24.04 }
+          - { language: go126, target: windows-x64, runner: windows-2022 }
+          - { language: gofmt126, target: linux-x64, runner: ubuntu-24.04 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
@@ -150,8 +163,20 @@ jobs:
           commands['go-default'] = commands['go'].copy()
           commands['gofmt'] = ['go','build','-trimpath','-buildvcs=false','-o',out,'cmd/gofmt']
           commands['minigzip'] = ['gcc','-O2','-Izlib','zlib/test/minigzip.c','-lz','-o',out]
-          if lang in ('go','go-default','gofmt'):
-              subprocess.run(['go','version'],check=True)
+          if lang.startswith('go'):
+              pinned = {'125':'go1.25.7', '126':'go1.26.1'}.get(lang[-3:])
+              if pinned:
+                  os.environ['GOTOOLCHAIN'] = pinned
+                  os.environ.pop('GOROOT', None)
+                  commands[lang] = commands[lang[:-3]].copy()
+              version = subprocess.check_output(['go','env','GOVERSION'],text=True,timeout=300).strip()
+              if pinned and version != pinned:
+                  raise SystemExit('Go compiler version mismatch')
+              if not version.startswith('go') or not version[2:].replace('.','').isdigit():
+                  raise SystemExit('Unexpected Go version format')
+              print('Go compiler',version,flush=True)
+              with open(os.environ['GITHUB_ENV'],'a',encoding='utf-8') as f:
+                  print('COMPILER_VERSION='+version,file=f)
           if win and lang == 'go':
               # Retain the COFF symbol for the specific frame function under test.
               os.environ.update(CGO_ENABLED='1', CC='gcc')
@@ -183,6 +208,18 @@ jobs:
                   pe = f.read(26)
                   if pe[:6] != b'PE\0\0\x64\x86' or pe[24:26] != b'\x0b\x02':
                       raise SystemExit('Expected a Windows x64 PE32+ executable')
+                  # Report the input directory size only. One row need not equal one source function.
+                  if lang == 'graalvm':
+                      optional = pe[24:] + f.read(142)
+                      if (len(optional) != 144 or int.from_bytes(pe[20:22],'little') < 144
+                              or int.from_bytes(optional[108:112],'little') < 4):
+                          raise SystemExit('Missing exception directory metadata')
+                      size = int.from_bytes(optional[140:144],'little')
+                      if size % 12:
+                          raise SystemExit('Invalid exception directory size')
+                      print('Input exception records',size//12)
+                      with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
+                          print(f'Input PE exception directory: {size//12:,} records. Record count can differ from function count.\n',file=f)
               else:
                   machine = 183 if target == 'linux-arm64' else 62
                   if header[:6] != b'\x7fELF\x02\x01' or int.from_bytes(header[18:20],'little') != machine:
@@ -225,7 +262,7 @@ jobs:
         id: check
         shell: python
         run: |
-          import gzip, hashlib, json, os, re, statistics, subprocess, tarfile, time, zipfile
+          import collections, gzip, hashlib, json, os, re, statistics, subprocess, tarfile, time, zipfile
           from pathlib import Path
           target, lang = os.environ['TARGET'], os.environ['LANGUAGE']
           ext = '.exe' if os.name == 'nt' else ''
@@ -240,6 +277,37 @@ jobs:
           tool.chmod(0o700)
           env = {k:v for k,v in os.environ.items() if k.upper() in
                  {'SYSTEMROOT','WINDIR','TEMP','TMP','TMPDIR','PATH','LANG','LC_ALL'}}
+          def phase(label):
+              # A failed step still leaves a fixed, public stage in its job summary.
+              print('Stage',label,flush=True)
+              with open(os.environ['GITHUB_OUTPUT'],'a',encoding='utf-8') as f:
+                  print('phase='+label,file=f)
+
+          def skip_counts(log, expected):
+              # Raw lines may contain addresses, paths or names. Emit only fixed labels and counts.
+              groups = collections.Counter()
+              for line in log.splitlines():
+                  if not line.startswith(b'skipped '):
+                      continue
+                  reason = line.partition(b': ')[2].lower()
+                  for term, name in (
+                      (b'import descriptor','pe-imports'), (b'go requires','go-frame'),
+                      (b'go abi','go-abi'), (b'go function padding','go-layout'),
+                      (b'budget','budget'), (b'size/range','range'), (b'extent','range'),
+                      (b'unwind','unwind'), (b'unsupported','unsupported')):
+                      if term in reason:
+                          groups[name] += 1
+                          break
+                  else:
+                      groups['other'] += 1
+              if sum(groups.values()) != expected:
+                  raise SystemExit('Skip record count mismatch')
+              return ','.join(f'{k}={v}' for k,v in sorted(groups.items())) or 'none'
+
+          def execution_failure(path, kind):
+              role = 'original' if path == source else 'verified'
+              phase(role+'-'+kind)
+              raise SystemExit('Program check failed: '+role+'-'+kind)
           def windows_peak(child):
               # Query only the test process we just started, before its handle is closed.
               import ctypes as ct
@@ -269,14 +337,28 @@ jobs:
                   record.unlink(missing_ok=True)
                   command = ['/usr/bin/time','-q','-f','%M','-o',str(record),'--',*command]
               start = time.perf_counter_ns()
-              with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, env=env) as child:
+              try:
+                  child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, env=env)
+              except OSError:
+                  execution_failure(path,'launch')
+              with child:
                   try:
                       stdout, stderr = child.communicate(data,timeout=20)
                   except subprocess.TimeoutExpired:
                       child.kill()
                       child.communicate()
-                      raise
+                      execution_failure(path,'timeout')
+                  if ext:
+                      code = child.returncode & 0xffffffff
+                      if code in (0xc000007b,0xc0000135,0xc0000139,0xc0000142):
+                          execution_failure(path,'loader')
+                      if code >= 0xc0000000:
+                          execution_failure(path,'runtime')
+                  elif child.returncode in (126,127):
+                      execution_failure(path,'launch-or-loader')
+                  elif child.returncode < 0 or child.returncode >= 128:
+                      execution_failure(path,'runtime')
                   elapsed = (time.perf_counter_ns()-start)/1e6
                   peak = windows_peak(child) if ext else int(record.read_text().strip()) or None
                   return child.returncode, stdout, stderr, elapsed, peak
@@ -305,7 +387,7 @@ jobs:
                       if decoded[:3] != (0,want,b''):
                           raise SystemExit('Failed to read independently compressed members')
                       results.append(decoded)
-              elif lang == 'gofmt':
+              elif lang.startswith('gofmt'):
                   for args,data,want in [
                       ([],b'package p\nfunc f(){println("test")}\n',b'package p\n\nfunc f() { println("test") }\n'),
                       (['-s'],b'package p\nvar s=[]int{1,2}\n',b'package p\n\nvar s = []int{1, 2}\n')]:
@@ -326,14 +408,16 @@ jobs:
                       results.append(case)
               return results
 
-          def report(status, detail, before, after):
+          def report(status, detail, before, after, diagnosis):
               values = None
               if after:
                   values = [output.stat().st_size,round(statistics.median(c[3] for c in after)*1000),
                             max((c[4] for c in after if c[4]),default=None)]
               key = f'{lang}_{target}'.replace('-','_')
               with open(os.environ['GITHUB_OUTPUT'],'a',encoding='utf-8') as result:
-                  print(key + '=' + json.dumps([status,len(after or []),values]),file=result)
+                  print(key + '=' + json.dumps([status,len(after or []),values,diagnosis,
+                        os.environ.get('COMPILER_VERSION',''),source.stat().st_size]),file=result)
+              print('Diagnosis',diagnosis)
               def metrics(path, cases, role):
                   ms = statistics.median(c[3] for c in cases)
                   peak = max((c[4] for c in cases if c[4]), default=None)
@@ -343,6 +427,7 @@ jobs:
               with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
                   print(f'### {lang} · {target} · {label}\n',file=out)
                   print(f'**{status}** — {detail}. Tool bundle `{os.environ["TOOL_LOCK"][:12]}`.\n',file=out)
+                  print(f'Diagnostics: `{diagnosis}`\n',file=out)
                   print('| Program | Cases | Bytes | Median process time (ms) | Peak memory (KiB) |',file=out)
                   print('|---|---:|---:|---:|---:|',file=out)
                   print(f'| Original | {metrics(source,before,"original")} |',file=out)
@@ -352,12 +437,14 @@ jobs:
                       print('| No output | 0 | — | — | — |',file=out)
                   print('\nTiming includes launch and I/O. Memory is the largest reported Linux RSS or Windows working set across cases. Unavailable readings are n/a.',file=out)
 
-          print('Compatibility schema v4', flush=True)
+          print('Compatibility schema v5', flush=True)
+          phase('original-behavior')
           expected = check(source)
           print(f'Original passed {len(expected)} cases', flush=True)
           original_hash = sha(source)
           selection = ['--symbol','main.frame'] if frame_only else ['--auto']
           print('Converting the verified input', flush=True)
+          phase('conversion')
           proc = subprocess.run([str(tool),'protect','--file',str(source),'--output',str(output),*selection],
                                 capture_output=True, timeout=900, env=env)
           if sha(source) != original_hash:
@@ -369,16 +456,19 @@ jobs:
               if (lang == 'graalvm' and target == 'windows-x64' and proc.returncode == 1
                       and rejected and not output.exists()
                       and reason == b'my_vmp: automatic discovery exceeds 4096 candidates'):
-                  report('Unsupported', 'Candidate capacity exceeded', expected, None)
+                  report('Unsupported', 'Candidate capacity exceeded', expected, None, 'capacity')
                   print('::warning::Candidate capacity exceeded. Original tests passed. No output or archive.')
                   raise SystemExit(0)
               # A diagnostic category does not turn a conversion or runtime failure into a pass.
               empty = re.search(rb'^automatic: candidates=(\d+), prepared=0, skipped=(\d+), seed=\d+\r?$',
                                 proc.stdout, re.M)
-              if (lang in ('go-default','gofmt','graalvm','nativeaot','zig') and proc.returncode == 1 and empty
+              observe = (lang in ('go-default','graalvm','nativeaot','zig') or lang.startswith('gofmt')
+                         or (lang in ('go125','go126') and ext))
+              if (observe and proc.returncode == 1 and empty
                       and int(empty[1]) > 0 and empty[1] == empty[2]
                       and b'no supported functions protected' in proc.stderr and not output.exists()):
-                  report('Unsupported', 'No eligible functions', expected, None)
+                  diagnosis = 'all-skipped ' + skip_counts(proc.stdout,int(empty[2]))
+                  report('Unsupported', 'No eligible functions', expected, None, diagnosis)
                   print('::warning::No eligible functions. Original tests passed. No output or archive.')
                   raise SystemExit(0)
               category = 'unclassified failure'
@@ -399,6 +489,7 @@ jobs:
               if not re.search(rb'^protected PE32\+ x86_64 function at 0x[0-9a-f]+ -> VM at 0x[0-9a-f]+\r?$', proc.stdout, re.M):
                   raise SystemExit('Missing confirmation of a transformed PE function')
               summary = 'Only main.frame (MinGW)'
+              diagnosis = 'named-function'
           else:
               stats = re.findall(rb'^automatic: candidates=(\d+), protected=(\d+), skipped=(\d+), seed=\d+\r?$',
                                  proc.stdout, re.M)
@@ -408,15 +499,19 @@ jobs:
               if protected < 1 or protected + skipped != total:
                   raise SystemExit('No verified transformation or inconsistent counts')
               summary = f'Protected {protected}, skipped {skipped}'
+              diagnosis = 'skips ' + skip_counts(proc.stdout,skipped)
+          phase('integrity')
           if output.is_symlink() or not output.is_file() or sha(source) != original_hash or sha(output) in (original_hash,sha(tool)):
               raise SystemExit('Output integrity check failed')
+          phase('verified-behavior')
           actual = check(output)
           if [x[:3] for x in actual] != [x[:3] for x in expected]:
               raise SystemExit('Program behavior changed')
-          report('Passed', summary, expected, actual)
+          report('Passed', summary, expected, actual, diagnosis)
           print(f'Passed {len(expected)} comparisons.', summary)
           if lang not in ('cpp','go','rust'):
               raise SystemExit(0)
+          phase('archive')
           Path('verified').mkdir()
           if ext:
               archive = Path('verified',stem + '.zip')
@@ -428,6 +523,15 @@ jobs:
                   t.add(output,arcname=output.name,recursive=False)
           with open(os.environ['GITHUB_OUTPUT'],'a') as f:
               print(f'archive={archive.as_posix()}',file=f)
+      - name: Record failed stage without printing program output
+        if: failure()
+        shell: python
+        env:
+          STAGE: ${{ steps.check.outputs.phase }}
+        run: |
+          import os
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
+              print('## Failed stage',os.environ.get('STAGE') or 'setup or build',file=out)
       - name: Upload the single verified archive
         if: steps.check.outputs.archive != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -445,11 +549,11 @@ jobs:
       actions: read
     timeout-minutes: 8
     steps:
-      - name: Compare native results with the v0.3.0 hosted run
+      - name: Compare native results with the v0.4.1 hosted run
         shell: python
         env:
           GH_TOKEN: ${{ github.token }}
-          BASELINE: '51540981505'
+          BASELINE: '51547155726'
           RESULTS: ${{ toJSON(needs.verify.outputs) }}
         run: |
           import io, json, os, re, subprocess, time, zipfile
@@ -461,7 +565,7 @@ jobs:
                   if not result.returncode:
                       return result.stdout
               return b''
-          job_pattern = re.compile(r'verify \(([a-z-]+), ([a-z0-9-]+)(?:, [a-z0-9.-]+)?\)')
+          job_pattern = re.compile(r'verify \(([a-z0-9-]+), ([a-z0-9-]+)(?:, [a-z0-9.-]+)?\)')
           metric = re.compile(rb'Z Metrics verified bytes=(\d+) median_us=(\d+) peak_kib=(na|\d+)\r?$', re.M)
           def measurements(data):
               matches = metric.findall(data)
@@ -483,23 +587,35 @@ jobs:
           def collect(job):
               key = job_pattern.fullmatch(job['name']).groups()
               if job['conclusion'] != 'success':
-                  return key,'Failed',None,0
+                  return key,'Failed',None,0,'see job summary','',None
               name = '_'.join(key).replace('-','_')
               value = current.get(name,'')
               if not value:
-                  return key,'Missing evidence',None,0
-              status, count, data = json.loads(value)
+                  return key,'Missing evidence',None,0,'unknown','',None
+              status, count, data, diagnosis, version, size = json.loads(value)
+              if (type(size) is not int or size <= 0 or not re.fullmatch(r'[a-z0-9,= -]+',diagnosis)
+                      or not re.fullmatch(r'go\d+\.\d+(?:\.\d+)?' if key[0].startswith('go') else '',version)):
+                  raise SystemExit('Invalid size, compiler or diagnostic')
               if status == 'Unsupported' and count == 0 and data is None:
-                  return key,status,None,0
-              expected = {'minigzip':11, 'gofmt':3}.get(key[0],6)
+                  if diagnosis != 'capacity' and not diagnosis.startswith('all-skipped '):
+                      raise SystemExit('Missing reason for unsupported case')
+                  return key,status,None,0,diagnosis,version,size
+              expected = 3 if key[0].startswith('gofmt') else 11 if key[0]=='minigzip' else 6
               if (status != 'Passed' or count != expected or not isinstance(data,list) or len(data) != 3
                       or not all(type(v) is int and v > 0 for v in data[:2])
                       or (data[2] is not None and (type(data[2]) is not int or data[2] <= 0))):
                   raise SystemExit('Malformed test result')
-              return key,status,data,count
+              return key,status,data,count,diagnosis,version,size
           jobs = json.loads(read('runs/'+os.environ['GITHUB_RUN_ID']+'/jobs?per_page=100'))
           tasks = [j for j in jobs['jobs'] if job_pattern.fullmatch(j['name'])]
-          if len(tasks) != 22 or len({job_pattern.fullmatch(j['name']).groups() for j in tasks}) != 22:
+          expected_keys = {(lang,platform) for lang in ('cpp','go','rust','nativeaot','graalvm','zig')
+                           for platform in ('linux-x64','linux-arm64','windows-x64')}
+          expected_keys.update({('minigzip','linux-x64'),('minigzip','linux-arm64'),
+                                ('go-default','windows-x64'),('gofmt','linux-x64')})
+          for suffix in ('125','126'):
+              expected_keys.update({('go'+suffix,'linux-x64'),('go'+suffix,'windows-x64'),
+                                    ('gofmt'+suffix,'linux-x64')})
+          if len(tasks) != len(expected_keys) or {job_pattern.fullmatch(j['name']).groups() for j in tasks} != expected_keys:
               raise SystemExit('Unexpected compatibility matrix')
           rows = sorted(map(collect,tasks))
           def cell(value, old, unit):
@@ -514,19 +630,18 @@ jobs:
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
               print('## Compatibility across native runners\n',file=out)
               print(f'{passed} passed · {unsupported} unsupported · {len(rows)-passed-unsupported} unresolved · {count} input comparisons\n',file=out)
-              print('Verified programs compared with [v0.3.0](https://github.com/forever-zephyr/my-vmp-compat/actions/runs/51540981505). New or missing baselines have no percentage. Time includes process launch. The minigzip case set changed, so its time and memory deltas are omitted.\n',file=out)
-              print('| Program | Runner | Result | Cases | Bytes | Median ms | Peak KiB |',file=out)
-              print('|---|---|---|---:|---:|---:|---:|',file=out)
-              for key,status,values,n in rows:
+              print('Verified programs compared with [v0.4.1](https://github.com/forever-zephyr/my-vmp-compat/actions/runs/51547155726). New or missing baselines have no percentage. Time includes process launch. Only the named Windows Go release sample uses external linking.\n',file=out)
+              print('| Program | Runner | Go version | Result | Cases | Input bytes | Verified bytes | Median ms | Peak KiB | Diagnostics |',file=out)
+              print('|---|---|---|---|---:|---:|---:|---:|---:|---|',file=out)
+              for key,status,values,n,diagnosis,version,size in rows:
                   old = baseline.get(key) or (None,None,None)
-                  if key[0]=='minigzip':
-                      old = (old[0],None,None)
                   label = 'go (main.frame only)' if key == ('go','windows-x64') else key[0]
                   cells = [cell(v,old[i],i) for i,v in enumerate(values)] if values else ['—']*3
-                  print('| '+' | '.join([label,key[1],status,str(n),*cells])+' |',file=out)
-                  print('Result',key[0],key[1],status,n,*cells)
-          if any(row[1] == 'Missing evidence' for row in rows):
-              raise SystemExit('Missing matrix result outputs')
+                  original = f'{size:,}' if size else '—'
+                  print('| '+' | '.join([label,key[1],version or '—',status,str(n),original,*cells,diagnosis])+' |',file=out)
+                  print('Result',key[0],key[1],status,n,*cells,version,diagnosis)
+          if passed + unsupported != len(rows):
+              raise SystemExit('Unresolved matrix result')
 
   publish:
     needs: [verify, comparison]
